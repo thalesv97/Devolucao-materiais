@@ -249,6 +249,24 @@ details summary{cursor:pointer;font-weight:600}
       </div>
       <div>
         <div class="card">
+          <h2>Material equivalente por spool</h2>
+          <p class="sub">Quando a Brasfels envia um material equivalente, troque o código só naquele spool. A partir daí o spool consome das NFs o código equivalente, e não o da base. A base de spools não é alterada e as baixas já lançadas não mudam.</p>
+          <div class="row">
+            <div class="field" style="min-width:260px"><label for="subSpool">Spool</label><input id="subSpool" list="dlSpools" placeholder="IS-M10B-…" autocomplete="off"></div>
+            <div class="field" style="min-width:260px"><label for="subFrom">Material da base (será trocado)</label><select id="subFrom"><option value="">— informe o spool —</option></select></div>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <div class="field" style="min-width:260px"><label for="subTo">Código equivalente enviado (como na NF)</label><input id="subTo" list="dlNfCodes" placeholder="PP-…" autocomplete="off"></div>
+            <div class="field" style="max-width:150px"><label for="subQty">Quantidade (opcional)</label><input id="subQty" placeholder="igual à base" inputmode="decimal"></div>
+          </div>
+          <div class="field" style="margin-top:8px"><label for="subObs">Motivo</label><input id="subObs" placeholder="Ex.: Brasfels enviou equivalente na NF 34065"></div>
+          <div class="small" id="subInfo" style="margin-top:8px"></div>
+          <div class="flex" style="margin-top:8px"><span class="sp"></span><button class="btn pri" id="btnSubAdd">Aplicar troca</button></div>
+          <h3>Trocas cadastradas</h3>
+          <div class="tbl" style="max-height:300px"><table><thead><tr><th>Spool</th><th>Código da base</th><th>Equivalente</th><th class="n">Qtd</th><th>Motivo</th><th>Situação</th><th></th></tr></thead><tbody id="subRows"></tbody></table></div>
+          <datalist id="dlSpools"></datalist><datalist id="dlNfCodes"></datalist>
+        </div>
+        <div class="card">
           <div class="flex"><h2 style="margin:0">Unidades por código e conversão</h2><span class="sp"></span><label class="small"><input type="checkbox" id="unitAll" style="width:auto"> mostrar todos</label></div>
           <p class="sub">Un base = unidade da base de spools (tubo = M, demais = PC). Se a NF vier em outra unidade, informe o fator: quantas unidades da NF equivalem a 1 unidade da base (ex.: base M e NF KG → kg por metro). Sem fator, o código não debita.</p>
           <input id="unitSearch" placeholder="Buscar código" style="margin-bottom:10px">
@@ -617,6 +635,18 @@ const Engine = (() => {
         qty: +it.qty || 0, vu: +it.vu || 0, inBase: false
       });
     }));
+    // material equivalente por spool: config.substitutions = [{spool, from, to, qty?}] troca o código só naquele spool
+    const nfDesc = new Map(); allLines.forEach(l => { if (!nfDesc.has(l.code)) nfDesc.set(l.code, l.desc); });
+    const subs = (cfg.substitutions || []).map(s => {
+      const rows = spoolIndex.get(String(s.spool || '').trim().toUpperCase()) || [];
+      const from = String(s.from || '').trim().toUpperCase(), to = normalize(s.to, cfg.prefixes);
+      const hit = rows.filter(r => r.code === from && !r.origCode);
+      if (!to || to === from) return { ...s, hit: 0 };
+      if (!codeDesc.has(to) && nfDesc.has(to)) codeDesc.set(to, nfDesc.get(to));
+      hit.forEach((r, i) => { r.origCode = from; r.origDesc = r.desc; r.origQty = r.qty; r.code = to; r.desc = codeDesc.get(to) || r.desc; if (+s.qty > 0) r.qty = i === 0 ? +s.qty : 0; });
+      if (hit.length) baseCodes.add(to);
+      return { ...s, hit: hit.length };
+    });
     allLines.forEach(l => { l.inBase = baseCodes.has(l.code); });
     allLines.sort(cmpLine);
     const lines = allLines.filter(l => l.nfStatus === 'ATIVA');
@@ -637,7 +667,7 @@ const Engine = (() => {
       const info = { code, baseUnit: base, nfUnit: nfU.join('/') || '', status, factor };
       unitCache.set(code, info); return info;
     }
-    return { cfg, spoolIndex, codeDesc, baseCodes, allLines, lines, unitInfo };
+    return { cfg, spoolIndex, codeDesc, baseCodes, allLines, lines, unitInfo, subs };
   }
 
   function returnedByLine(movements, excludePkg) {
@@ -674,7 +704,7 @@ const Engine = (() => {
     const demandLines = [];
     spools.filter(s => s.status === 'OK').forEach(s => P.spoolIndex.get(s.spool.toUpperCase()).forEach(r => {
       const u = P.unitInfo(r.code);
-      demandLines.push({ row: r.row, spool: r.spool, code: r.code, desc: r.desc, qtyBase: r6(r.qty), unitBase: u.baseUnit, qtyNF: u.factor == null ? null : r6(r.qty * u.factor), unitNF: u.nfUnit || u.baseUnit });
+      demandLines.push({ row: r.row, spool: r.spool, code: r.code, origCode: r.origCode || '', desc: r.desc, qtyBase: r6(r.qty), unitBase: u.baseUnit, qtyNF: u.factor == null ? null : r6(r.qty * u.factor), unitNF: u.nfUnit || u.baseUnit });
     }));
     const codes = new Map();
     demandLines.forEach(d => {
@@ -713,14 +743,14 @@ const Engine = (() => {
       let i = 0, rem = al.length ? al[0].withdrawn : 0;
       ds.forEach(d => {
         let need = d.qtyNF == null ? d.qtyBase : d.qtyNF;   // unidade divergente: nada é debitado, tudo fica como falta
-        if (d.qtyNF == null) { details.push({ spool: d.spool, code, desc: d.desc, unit: d.unitBase, qty: need, nf: '', item: '', lineId: '', date: '', missing: true }); return; }
+        if (d.qtyNF == null) { details.push({ spool: d.spool, code, origCode: d.origCode, desc: d.desc, unit: d.unitBase, qty: need, nf: '', item: '', lineId: '', date: '', missing: true }); return; }
         while (need > EPS && i < al.length) {
           const t = r6(Math.min(need, rem));
-          if (t > EPS) details.push({ spool: d.spool, code, desc: d.desc, unit: al[i].unit, qty: t, nf: al[i].nf, item: al[i].item, lineId: al[i].lineId, date: al[i].date, vu: al[i].vu, codeNF: al[i].codeNF });
+          if (t > EPS) details.push({ spool: d.spool, code, origCode: d.origCode, desc: d.desc, unit: al[i].unit, qty: t, nf: al[i].nf, item: al[i].item, lineId: al[i].lineId, date: al[i].date, vu: al[i].vu, codeNF: al[i].codeNF });
           need = r6(need - t); rem = r6(rem - t);
           if (rem <= EPS) { i++; rem = i < al.length ? al[i].withdrawn : 0; }
         }
-        if (need > EPS) details.push({ spool: d.spool, code, desc: d.desc, unit: d.unitNF, qty: need, nf: '', item: '', lineId: '', date: '', missing: true });
+        if (need > EPS) details.push({ spool: d.spool, code, origCode: d.origCode, desc: d.desc, unit: d.unitNF, qty: need, nf: '', item: '', lineId: '', date: '', missing: true });
       });
     });
     // 4b. faltas por spool (auditoria): todo spool que usa um código com problema, com o que foi atendido e o que falta
@@ -775,7 +805,7 @@ const Engine = (() => {
 
   function movementsFromResult(res, date) {
     const now = new Date().toISOString();
-    return res.details.filter(d => !d.missing).map((d, i) => ({ id: res.pkgId + '#' + (i + 1), pkg: res.pkgId, date, spool: d.spool, nf: d.nf, item: d.item, lineId: d.lineId, code: d.code, codeNF: d.codeNF, desc: d.desc, unit: d.unit, qty: d.qty, vu: d.vu, status: 'LANÇADO', kind: 'PACOTE', createdAt: now }));
+    return res.details.filter(d => !d.missing).map((d, i) => ({ id: res.pkgId + '#' + (i + 1), pkg: res.pkgId, date, spool: d.spool, nf: d.nf, item: d.item, lineId: d.lineId, code: d.code, ...(d.origCode ? { origCode: d.origCode } : {}), codeNF: d.codeNF, desc: d.desc, unit: d.unit, qty: d.qty, vu: d.vu, status: 'LANÇADO', kind: 'PACOTE', createdAt: now }));
   }
   /* Reconstrói o saldo lote a lote, em ordem de lançamento. lots = [{id, createdAt, ...}] (só LANÇADOS contam). */
   function replay(ctx, lots, prep) {
@@ -815,7 +845,7 @@ const chip = s => s ? `<span class="chip ${chipCls(s)}">${esc(s)}</span>` : '';
 /* ---------------- estado ---------------- */
 const DEFAULT_ALIASES = { MT: 'M', MTS: 'M', METRO: 'M', 'PÇ': 'PC', PCS: 'PC', PECA: 'PC', 'PEÇA': 'PC', UND: 'UN' };
 function freshState() {
-  return { version: 2, config: { prefixes: ['BB-'], aliases: { ...DEFAULT_ALIASES }, factors: {}, unitOverrides: {} }, addedNfs: [], nfStatus: {}, movements: [], packages: [], deletions: [], draft: { id: '', date: todayISO(), spools: [] }, spoolBase: null, savedAt: null, lastBackup: null };
+  return { version: 2, config: { prefixes: ['BB-'], aliases: { ...DEFAULT_ALIASES }, factors: {}, unitOverrides: {}, substitutions: [] }, addedNfs: [], nfStatus: {}, movements: [], packages: [], deletions: [], draft: { id: '', date: todayISO(), spools: [] }, spoolBase: null, savedAt: null, lastBackup: null };
 }
 let state;
 try { state = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { state = null; }
@@ -954,7 +984,7 @@ function renderPacote(res) {
     out.innerHTML = faltaHtml(res);
   } else {
     out.innerHTML = `<div class="tbl"><table><thead><tr><th>Spool</th><th>Código</th><th>Descrição</th><th>Un</th><th class="n">Qtd</th><th>NF</th><th class="n">Item NF</th></tr></thead><tbody>
-    ${res.details.map(d => `<tr class="${d.missing ? 'hl' : ''}"><td class="code">${esc(d.spool)}</td><td class="code">${esc(d.code)}</td><td>${esc(d.desc)}</td><td>${esc(d.unit)}</td><td class="n">${q(d.qty)}</td><td>${d.missing ? chip('SEM SALDO') : esc(d.nf)}</td><td class="n">${esc(d.item)}</td></tr>`).join('')}
+    ${res.details.map(d => `<tr class="${d.missing ? 'hl' : ''}"><td class="code">${esc(d.spool)}</td><td class="code">${esc(d.code)}${d.origCode ? `<div class="small muted" style="font-family:inherit">equivalente · base: ${esc(d.origCode)}</div>` : ''}</td><td>${esc(d.desc)}</td><td>${esc(d.unit)}</td><td class="n">${q(d.qty)}</td><td>${d.missing ? chip('SEM SALDO') : esc(d.nf)}</td><td class="n">${esc(d.item)}</td></tr>`).join('')}
     </tbody></table></div>`;
   }
 }
@@ -1317,7 +1347,88 @@ function renderConfig() {
   const sb = state.spoolBase; const rowsB = spoolRows();
   $('baseSpoolInfo').innerHTML = `${esc(sb ? sb.file + ' (importada em ' + new Date(sb.importedAt).toLocaleString('pt-BR') + ')' : DATA.spoolBaseFile + ' (original)')}<br>${rowsB.length} linhas · ${new Set(rowsB.map(r => r[0])).size} spools · ${pr.baseCodes.size} códigos`;
   $('btnBaseRestore').style.display = sb ? '' : 'none';
+  renderSubs();
 }
+
+/* ---------------- Material equivalente por spool ---------------- */
+let dlKey = '';
+function subShipped() { const m = new Map(); state.movements.forEach(v => { if (v.status === 'LANÇADO' && v.spool) m.set(String(v.spool).toUpperCase(), v.pkg); }); return m; }
+function renderSubs() {
+  const pr = prep();
+  const k = spoolRows().length + '|' + pr.lines.length;
+  if (k !== dlKey) {   // listas de sugestão: spools da base e códigos das NFs ativas
+    dlKey = k;
+    $('dlSpools').innerHTML = [...pr.spoolIndex.values()].map(r => `<option value="${esc(r[0].spool)}">`).join('');
+    const nfc = new Map(); pr.lines.forEach(l => { if (!nfc.has(l.code)) nfc.set(l.code, l.desc); });
+    $('dlNfCodes').innerHTML = [...nfc].sort((a, b) => a[0].localeCompare(b[0])).map(([c, d]) => `<option value="${esc(c)}" label="${esc(d)}">`).join('');
+  }
+  const sh = subShipped();
+  const list = state.config.substitutions || [];
+  $('subRows').innerHTML = list.length ? list.map((s, i) => {
+    const ap = (pr.subs || [])[i] || {}; const env = sh.get(String(s.spool).toUpperCase());
+    const sit = !ap.hit ? chip('NÃO APLICADA') + '<div class="small muted">spool ou código não está mais na base</div>' : env ? chip('JÁ ENVIADO') + `<div class="small muted">${esc(env)}: não muda o que já foi lançado</div>` : chip('ATIVA');
+    return `<tr><td class="code">${esc(s.spool)}</td><td class="code">${esc(s.from)}</td><td class="code">${esc(s.to)}<div class="small muted" style="font-family:inherit">${esc(pr.codeDesc.get(s.to) || '')}</div></td><td class="n">${s.qty > 0 ? q(s.qty) : '<span class="muted">igual</span>'}</td><td class="small">${esc(s.obs || '')}<div class="muted">${esc(s.by || '')} · ${s.at ? new Date(s.at).toLocaleDateString('pt-BR') : ''}</div></td><td>${sit}</td><td><button class="x" data-subrm="${i}" title="Desfazer a troca">×</button></td></tr>`;
+  }).join('') : '<tr><td colspan="7"><div class="empty">Nenhuma troca cadastrada.</div></td></tr>';
+}
+function subSpoolRows() { const r = prep().spoolIndex.get($('subSpool').value.trim().toUpperCase()); return r || null; }
+function subFillFrom() {
+  const rows = subSpoolRows(); const sel = $('subFrom'); const prev = sel.value;
+  if (!rows) { sel.innerHTML = `<option value="">${$('subSpool').value.trim() ? '— spool não encontrado na base —' : '— informe o spool —'}</option>`; subInfo(); return; }
+  const seen = new Set();
+  sel.innerHTML = '<option value="">— escolha o material —</option>' + rows.map(r => {
+    const code = r.origCode || r.code; if (seen.has(code)) return ''; seen.add(code);
+    const qt = rows.filter(x => (x.origCode || x.code) === code).reduce((a, x) => a + (x.origQty ?? x.qty), 0);
+    return `<option value="${esc(code)}">${esc(code)} · ${q(qt)} ${esc(prep().unitInfo(code).baseUnit)} · ${esc(String(r.origDesc || r.desc || '').slice(0, 60))}${r.origCode ? ' (já trocado → ' + esc(r.code) + ')' : ''}</option>`;
+  }).join('');
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  subInfo();
+}
+function subInfo() {
+  const pr = prep(); const from = $('subFrom').value; const to = Engine.normalize($('subTo').value, state.config.prefixes); const out = [];
+  if (from) {
+    const fu = pr.unitInfo(from); out.push(`Base: <b class="mono">${esc(from)}</b> · un ${esc(fu.baseUnit)}`);
+  }
+  if (to) {
+    const ret = Engine.returnedByLine(state.movements); const ls = pr.lines.filter(l => l.code === to);
+    if (!ls.length) out.push(`<span class="chip bad">${esc(to)} não aparece em nenhuma NF ativa</span> <span class="muted">confira o código (sem o prefixo BB-) ou cadastre a NF antes.</span>`);
+    else {
+      const saldo = Engine.r6(ls.reduce((a, l) => a + Math.max(0, l.qty - (ret.get(l.lineId) || 0)), 0)); const un = [...new Set(ls.map(l => l.unit))].join('/');
+      out.push(`Equivalente: <b class="mono">${esc(to)}</b> · ${esc(ls[0].desc)} · saldo <b>${q(saldo)} ${esc(un)}</b> em ${new Set(ls.map(l => l.nf)).size} NF(s): ${esc([...new Set(ls.map(l => l.nf))].join(', '))}`);
+      if (from && pr.unitInfo(from).baseUnit !== un) out.push(`<span class="chip warn">unidade diferente</span> <span class="muted">o material da base está em ${esc(pr.unitInfo(from).baseUnit)} e o equivalente vem em ${esc(un)} na NF. Informe a quantidade em ${esc(un)}; se o código aparecer como UNIDADE DIVERGENTE, ajuste a unidade dele em "Unidades por código".</span>`);
+    }
+  }
+  $('subInfo').innerHTML = out.map(x => '<div>' + x + '</div>').join('');
+}
+$('subSpool').oninput = subFillFrom; $('subFrom').onchange = subInfo; $('subTo').oninput = subInfo;
+$('btnSubAdd').onclick = () => {
+  const rows = subSpoolRows(); if (!rows) return toast('Spool não encontrado na base.', true);
+  const spool = rows[0].spool, from = $('subFrom').value, to = Engine.normalize($('subTo').value, state.config.prefixes);
+  const qtyTxt = $('subQty').value.trim(), qty = qtyTxt ? Engine.r6(parseNum(qtyTxt)) : null, obs = $('subObs').value.trim();
+  if (!from) return toast('Escolha o material da base que será trocado.', true);
+  if (!to) return toast('Informe o código equivalente.', true);
+  if (to === from) return toast('O código equivalente é igual ao da base.', true);
+  if (qtyTxt && !(qty > 0)) return toast('Quantidade inválida.', true);
+  if (!obs) return toast('Informe o motivo da troca.', true);
+  const pr = prep();
+  if (!pr.lines.some(l => l.code === to) && !confirm(`O código ${to} não aparece em nenhuma NF ativa. O spool vai ficar com falta até a NF ser cadastrada. Aplicar mesmo assim?`)) return;
+  const env = subShipped().get(spool.toUpperCase());
+  if (env && !confirm(`O spool ${spool} já foi enviado no ${env}. A troca não altera essa baixa; só vale se o lote for estornado e relançado. Continuar?`)) return;
+  const list = state.config.substitutions || (state.config.substitutions = []);
+  const i = list.findIndex(s => String(s.spool).toUpperCase() === spool.toUpperCase() && s.from === from);
+  let by = ''; try { by = sessionStorage.getItem('devolucao-spools-sessao') || ''; } catch (e) {}
+  const entry = { spool, from, to, qty: qty || null, obs, at: new Date().toISOString(), by: by || (Sync.cfg && Sync.cfg.login) || '' };
+  if (i >= 0) list[i] = entry; else list.push(entry);
+  $('subTo').value = ''; $('subQty').value = ''; $('subObs').value = '';
+  render(); subFillFrom();
+  save(`Material equivalente: ${spool} ${from} -> ${to}`).then(ok => ok && toast(`Troca aplicada: ${spool} passa a consumir ${to}.`));
+};
+$('subRows').onclick = e => {
+  const b = e.target.closest('[data-subrm]'); if (!b) return;
+  const list = state.config.substitutions; const s = list[+b.dataset.subrm]; if (!s) return;
+  if (!confirm(`Desfazer a troca do spool ${s.spool}? Ele volta a consumir ${s.from}.`)) return;
+  list.splice(+b.dataset.subrm, 1); render(); subFillFrom();
+  save(`Desfeita troca de material: ${s.spool} ${s.from} -> ${s.to}`).then(ok => ok && toast('Troca desfeita.'));
+};
 $('spoolBaseFile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
@@ -1404,7 +1515,7 @@ function reportFromResult(res, status) {
 function reportFromPackage(p) {
   const v = lotView(p);
   const lineMap = new Map(v.lines.map(l => [l.lineId, l]));
-  const details = state.movements.filter(m => m.pkg === p.id).map(m => ({ spool: m.spool, code: m.code, desc: m.desc, unit: m.unit, qty: m.qty, nf: m.nf, item: m.item, codeNF: m.codeNF, date: (lineMap.get(m.lineId) || {}).date }));
+  const details = state.movements.filter(m => m.pkg === p.id).map(m => ({ spool: m.spool, code: m.code, origCode: m.origCode || '', desc: m.desc, unit: m.unit, qty: m.qty, nf: m.nf, item: m.item, codeNF: m.codeNF, date: (lineMap.get(m.lineId) || {}).date }));
   const status = p.status + (p.status === 'ESTORNADO' ? ' (' + (p.reverseObs || '') + ')' : '') + ' · lançado em ' + new Date(p.createdAt).toLocaleString('pt-BR');
   if (!v.step) { const cur = computeCurrent(); return { id: p.id, date: p.date, status, nfInvolved: p.snapshot.nfInvolved, allocations: p.snapshot.allocations, codes: p.snapshot.codes, details, saldoLines: cur.lines, nfSummary: cur.nfSummary, saldoLabel: 'Lote estornado: posição ATUAL das NFs', blockers: [], spools: p.spools.map(s => ({ spool: s, status: 'OK' })), removed: p.removedForAudit || [] }; }
   return { id: p.id, date: p.date, status, nfInvolved: v.nfSummary.filter(n => n.withdrawnLines > 0), allocations: v.lines.filter(l => l.withdrawn > 0), codes: p.snapshot.codes, details, saldoLines: v.lines, nfSummary: v.nfSummary, saldoLabel: 'Saldo logo após este lote (recalculado pela sequência de lançamentos)', blockers: [], spools: p.spools.map(s => ({ spool: s, status: 'OK' })), removed: p.removedForAudit || [] };
@@ -1492,8 +1603,8 @@ async function exportReport(R) {
     const wd = wb.addWorksheet('Detalhe por spool');
     title(wd, 'Detalhe por spool', [['Pacote', R.id], ['Situação', R.status]]);
     const d = R.details;
-    addTable(wd, 5, ['Spool', 'Código', 'Descrição', 'Un', 'Qtd', 'NF de origem', 'Item NF', 'Código na NF', 'Emissão NF'], d.map(x => [x.spool, x.code, x.desc, x.unit, x.qty, x.missing ? 'SEM SALDO' : +x.nf, x.item, x.codeNF || '', dt(x.date)]), [32, 22, 46, 6, 10, 12, 8, 24, 11], [null, null, null, null, Q3]);
-    paint(wd, 5, d.length, 9, j => d[j].missing ? { fill: 'FFF8C9C9' } : null);
+    addTable(wd, 5, ['Spool', 'Código', 'Descrição', 'Un', 'Qtd', 'NF de origem', 'Item NF', 'Código na NF', 'Emissão NF', 'Equivalente de (código da base)'], d.map(x => [x.spool, x.code, x.desc, x.unit, x.qty, x.missing ? 'SEM SALDO' : +x.nf, x.item, x.codeNF || '', dt(x.date), x.origCode || '']), [32, 22, 46, 6, 10, 12, 8, 24, 11, 24], [null, null, null, null, Q3]);
+    paint(wd, 5, d.length, 10, j => d[j].missing ? { fill: 'FFF8C9C9' } : null);
     wd.views = [{ state: 'frozen', ySplit: 5 }];
   }
   if (!R.onlySaldo) audit();
